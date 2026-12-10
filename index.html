@@ -436,7 +436,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
   'use strict';
   var SUPABASE_URL = 'https://vokymialjqkxeejmguok.supabase.co';
   var SUPABASE_ANON_KEY = 'sb_publishable_XZrYoL6LnOkMbqDzoiDhxA_C8kG0EB5';
-  var sb = (window.supabase && SUPABASE_URL !== 'https://vokymialjqkxeejmguok.supabase.co')
+  var sb = (window.supabase && SUPABASE_URL !== 'YOUR_SUPABASE_URL')
     ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
     : null;
   var currentUser = null;
