@@ -611,6 +611,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
     return { mode: 'work', workMin: 25, breakSecs: 120, sched: { on: false, from: '09:00', to: '20:00' }, skin: 'dark', lang: (navigator.language || '').toLowerCase().indexOf('uk') === 0 ? 'uk' : 'en', email: '',
       pro: false, account: false, profile: { nick: '', avatar: '🙂', bio: '' }, sessions: 0, voiceUsed: false, battery: 78, week: mondayStr(), days: w.days, hours: w.hours,
       coach: { set: false, sex: 'f', age: 30, height: 170, weight: 70, act: 1.375, goal: 'keep' },
+      owner: '', updatedAt: 0,
       water: 0, waterDay: todayStr(), habits: { day: todayStr(), done: [], custom: [], hidden: [] }, food: { day: todayStr(), items: [] }, strain: { eyes: 0, neck: 0, back: 0, wrists: 0 }, strainDay: todayStr() };
   }
   function load() {
@@ -641,7 +642,9 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
     return d;
   }
   var S = load();
-  function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+  // saveLocal: this device only. save: a change made by the user, so it also goes to the cloud.
+  function saveLocal() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+  function save() { S.updatedAt = Date.now(); saveLocal(); schedulePush(); }
   function weekTotal() { return S.days.reduce(function (a, b) { return a + b; }, 0); }
   function applySkin() {
     var paper = S.skin === 'paper';
@@ -651,25 +654,43 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
     if (meta) meta.setAttribute('content', paper ? '#F6F1E7' : '#121417');
   }
 
-  function pushStateToCloud() {
+  var cloudReady = false, pushTimer = null, pushPending = false;
+  function schedulePush() {
     if (!sb || !currentUser) return;
+    pushPending = true;
+    // Nothing is sent until the cloud copy has been read, so an old copy cannot overwrite it.
+    if (!cloudReady) return;
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(pushStateToCloud, 800);
+  }
+  function pushStateToCloud() {
+    clearTimeout(pushTimer);
+    if (!sb || !currentUser || !cloudReady) return Promise.resolve(false);
     var payload = Object.assign({}, S);
-    delete payload.pro;
-    delete payload.account;
-    delete payload.email;
-    delete payload.profile;
+    ['pro', 'account', 'email', 'profile', 'owner'].forEach(function (k) { delete payload[k]; });
+    pushPending = false;
 
-    sb.from('app_state').upsert({
+    return sb.from('app_state').upsert({
       user_id: currentUser.id,
       data: payload,
       updated_at: new Date().toISOString()
     }).then(function (res) {
-      if (res.error) console.error('app_state sync error:', res.error.message);
-    });
+      if (res.error) { pushPending = true; console.error('app_state sync error:', res.error.message); return false; }
+      return true;
+    }, function (e) { pushPending = true; console.error('app_state sync error:', e); return false; });
   }
+  function flushPush() { return pushPending ? pushStateToCloud() : Promise.resolve(true); }
+
+  // Empty state for this device, keeping the language choice.
+  function freshState() { var lang = S.lang; S = defaults(); S.lang = lang; }
 
   function pullFromCloud(user) {
+    // A copy saved by the previous version has no owner yet: claim it for the same email.
+    if (!S.owner && S.account && S.email && S.email === user.email) { S.owner = user.id; S.updatedAt = S.updatedAt || Date.now(); }
+    // Data of another account must never move into this one.
+    if (S.owner && S.owner !== user.id) { freshState(); saveLocal(); }
     currentUser = user;
+    cloudReady = false;
     S.account = true;
     S.email = user.email || '';
 
@@ -677,6 +698,9 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
       sb.from('profiles').select('*').eq('id', user.id).maybeSingle(),
       sb.from('app_state').select('data').eq('user_id', user.id).maybeSingle()
     ]).then(function (res) {
+      if (!currentUser || currentUser.id !== user.id) return;
+      var failed = res[0].error || res[1].error;
+      if (failed) { console.error('cloud load error:', failed.message); toast(L('Could not load your cloud data.', 'Не вдалося завантажити дані з хмари.')); renderAll(); return; }
       var prof = res[0].data;
       var st = res[1].data;
 
@@ -697,23 +721,38 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
         }).then(function (r) { if (r.error) console.error('profile insert error:', r.error.message); });
       }
 
-      if (st && st.data && typeof st.data === 'object') {
-        Object.keys(st.data).forEach(function (k) {
-          if (k !== 'pro' && k !== 'account' && k !== 'email' && k !== 'profile') {
-            S[k] = st.data[k];
-          }
+      var cloud = st && st.data && typeof st.data === 'object' ? st.data : null;
+      // The newer copy wins. Unsent changes on this device are newer than the cloud.
+      var useCloud = cloud && !(S.owner === user.id && S.updatedAt > (cloud.updatedAt || 0));
+      S.owner = user.id;
+      if (useCloud) {
+        var merged = Object.assign({}, S);
+        Object.keys(cloud).forEach(function (k) {
+          if (['pro', 'account', 'email', 'profile', 'owner'].indexOf(k) < 0) merged[k] = cloud[k];
         });
-        if (S.waterDay !== todayStr()) { S.waterDay = todayStr(); S.water = 0; }
-        if (S.strainDay !== todayStr()) { S.strainDay = todayStr(); S.strain = { eyes: 0, neck: 0, back: 0, wrists: 0 }; }
-        if (S.habits && S.habits.day !== todayStr()) { S.habits.day = todayStr(); S.habits.done = []; }
-        if (S.food && S.food.day !== todayStr()) { S.food = { day: todayStr(), items: [] }; }
-      } else {
-        pushStateToCloud();
+        merged.updatedAt = cloud.updatedAt || 0;
+        S = merged;
+        saveLocal();
+        S = load(); // same checks and day/week reset as a normal start
       }
+      saveLocal();
+      cloudReady = true;
+      if (!useCloud) pushStateToCloud();
+      else pushPending = false;
 
       applySkin();
-      try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+      if (T.state === 'idle') resetTimer(false);
       renderAll();
+    }).catch(function (e) { console.error('cloud load error:', e); });
+  }
+
+  function pullIfNewer() {
+    var user = currentUser;
+    if (!user) return;
+    if (!cloudReady) { pullFromCloud(user); return; }
+    sb.from('app_state').select('data').eq('user_id', user.id).maybeSingle().then(function (res) {
+      var cloud = res.data && res.data.data;
+      if (!res.error && cloud && (cloud.updatedAt || 0) > S.updatedAt) pullFromCloud(user);
     });
   }
 
@@ -956,7 +995,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
     if (T.state === 'running' && S.mode !== 'dnd' && inActive()) {
       T.remaining -= dt;
       T.acc += dt;
-      if (T.acc >= 60) { T.acc -= 60; S.battery = Math.max(5, S.battery - 1); save(); updateBattery(); }
+      if (T.acc >= 60) { T.acc -= 60; S.battery = Math.max(5, S.battery - 1); saveLocal(); updateBattery(); }
       if (T.remaining <= 0) { T.remaining = 0; T.state = 'alert'; renderHome(); return; }
     }
     updateHome();
@@ -1145,7 +1184,9 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
   }
   function resetAll() {
     try { localStorage.removeItem(KEY); } catch (e) {}
-    S = defaults(); applySkin(); resetTimer(false); FILTER = 'all'; voicePref = false;
+    var keep = { account: S.account, email: S.email, owner: S.owner, pro: S.pro, profile: S.profile };
+    S = defaults(); if (currentUser) { Object.assign(S, keep); save(); }
+    applySkin(); resetTimer(false); FILTER = 'all'; voicePref = false;
     renderAll(); toast('Prototype reset.');
   }
   /* ---------- food diary ---------- */
@@ -1786,15 +1827,20 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
     });
   }
   function logout() {
-    if (sb) sb.auth.signOut();
-    currentUser = null;
-    S.account = false;
-    S.email = '';
-    S.pro = false;
-    applySkin();
-    save();
-    renderAll();
-    toast('Logged out.');
+    flushPush().then(function (sent) {
+      if (sb) sb.auth.signOut();
+      currentUser = null;
+      cloudReady = false;
+      clearTimeout(pushTimer);
+      if (sent) freshState();
+      // Not sent (offline): keep the data; owner stops another account from receiving it.
+      else { S.account = false; S.email = ''; S.pro = false; }
+      saveLocal();
+      applySkin();
+      resetTimer(false);
+      renderAll();
+      toast('Logged out.');
+    });
   }
   function deleteAccount() {
     if (!sb || !currentUser) return;
@@ -1804,6 +1850,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
       try { localStorage.removeItem(KEY); } catch (e) {}
       S = defaults();
       currentUser = null;
+      cloudReady = false;
+      clearTimeout(pushTimer);
       applySkin();
       resetTimer(false);
       renderAll();
@@ -1850,10 +1898,17 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 28px; }
         pullFromCloud(res.data.session.user);
       } else if (S.account) {
         S.account = false; S.email = ''; S.pro = false;
-        save(); renderAll();
+        saveLocal(); renderAll();
       }
     });
   }
+  // Leaving the tab: send now. Coming back: pick up changes made on another device.
+  document.addEventListener('visibilitychange', function () {
+    if (!sb || !currentUser) return;
+    if (document.visibilityState === 'hidden') flushPush();
+    else if (!P) (cloudReady ? flushPush() : Promise.resolve(true)).then(function (ok) { if (ok) pullIfNewer(); });
+  });
+  window.addEventListener('online', function () { if (!currentUser) return; if (cloudReady) flushPush(); else pullFromCloud(currentUser); });
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', function () {
       navigator.serviceWorker.register('./sw.js').catch(function () {});
